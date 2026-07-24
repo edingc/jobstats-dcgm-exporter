@@ -27,10 +27,20 @@ type Counter struct {
 	FieldName string     `json:"field_name"`
 	PromType  string     `json:"prom_type"`
 	Help      string     `json:"help"`
+	// Jobstats: optional legacy alias metric declared by three extra CSV fields
+	// (alias name, alias help, integer value multiplier).
+	AlterFieldName string `json:"alter_field_name,omitempty"`
+	AlterHelp      string `json:"alter_help,omitempty"`
+	Multiplier     int    `json:"multiplier,omitempty"`
 }
 
 func (c Counter) IsLabel() bool {
 	return c.PromType == "label"
+}
+
+// HasAlias reports whether the counter declares a Jobstats legacy alias metric.
+func (c Counter) HasAlias() bool {
+	return c.AlterFieldName != ""
 }
 
 func (c Counter) IsProfilingMetric() bool {

@@ -245,6 +245,15 @@ func (s *Info) initializeGPUInfo(gOpt appconfig.DeviceOptions, useFakeGPUs bool)
 		}
 	}
 
+	// Jobstats: attach MIG device UUIDs so job mapping and alias metrics can
+	// identify MIG devices; DCGM does not expose these UUIDs.
+	if s.hasMIGInstances() {
+		if err := s.collectMIGUUIDs(); err != nil {
+			slog.Warn("Jobstats: could not collect MIG device UUIDs from nvidia-smi; "+
+				"MIG job mapping by UUID will be unavailable", "error", err)
+		}
+	}
+
 	s.gOpt = gOpt
 	err = s.verifyDevicePresence()
 	if err == nil {

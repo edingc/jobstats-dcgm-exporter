@@ -142,6 +142,14 @@ func addGroup(
 		}
 	}
 
+	// Jobstats: GPU samples annotated with a Slurm job also feed the legacy
+	// nvidia_gpu_jobId / nvidia_gpu_jobUid families.
+	if group == dcgm.FE_GPU {
+		if err := addSlurmJobFamilies(builders, countersForGroup, metrics); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -184,6 +192,11 @@ func addCounterMetrics(
 
 		builder.seen[signature] = struct{}{}
 		builder.family.Metric = append(builder.family.Metric, dtoMetric)
+	}
+
+	// Jobstats: counters configured with an alias render a second legacy family.
+	if group == dcgm.FE_GPU && counter.HasAlias() {
+		return addAliasCounterMetrics(builders, counter, metrics)
 	}
 
 	return nil
@@ -319,7 +332,9 @@ func metricLabels(
 			return nil, err
 		}
 
-		if err := builder.add(metric.UUID, metric.GPUUUID); err != nil {
+		// Jobstats: MIG devices report their MIG UUID when the HPC mapper
+		// resolved one.
+		if err := builder.add(metric.UUID, jobstatsUUID(metric)); err != nil {
 			return nil, err
 		}
 

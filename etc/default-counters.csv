@@ -1,6 +1,8 @@
 # Format
 # If line starts with a '#' it is considered a comment
 # DCGM FIELD, Prometheus metric type, help message
+# Jobstats: a row may append three extra fields declaring a legacy alias metric:
+# ..., alias metric name, alias help message, value multiplier
 
 # Clocks
 DCGM_FI_DEV_SM_CLOCK,  gauge, SM clock frequency (in MHz).
@@ -8,10 +10,10 @@ DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz).
 
 # Temperature
 DCGM_FI_DEV_MEMORY_TEMP, gauge, Memory temperature (in C).
-DCGM_FI_DEV_GPU_TEMP,    gauge, GPU temperature (in C).
+DCGM_FI_DEV_GPU_TEMP,    gauge, GPU temperature (in C).,nvidia_gpu_temperature_celsius,Temperature of the GPU device in celsius, 1
 
 # Power
-DCGM_FI_DEV_POWER_USAGE,              gauge, Power draw (in W).
+DCGM_FI_DEV_POWER_USAGE,              gauge, Power draw (in W).,nvidia_gpu_power_usage_milliwatts,Power usage of the GPU device in milliwatts, 1000
 DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, counter, Total energy consumption since boot (in mJ).
 
 # PCIE
@@ -20,7 +22,7 @@ DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, counter, Total energy consumption since bo
 DCGM_FI_DEV_PCIE_REPLAY_COUNTER, counter, Total number of PCIe retries.
 
 # Utilization (the sample period varies depending on the product)
-DCGM_FI_DEV_GPU_UTIL,      gauge, GPU utilization (in %).
+DCGM_FI_DEV_GPU_UTIL,      gauge, GPU utilization (in %)., nvidia_gpu_duty_cycle, Percent of time over the past sample period during which one or more kernels were executing on the GPU device, 1
 DCGM_FI_DEV_MEM_COPY_UTIL, gauge, Memory utilization (in %).
 DCGM_FI_DEV_ENC_UTIL,      gauge, Encoder utilization (in %).
 DCGM_FI_DEV_DEC_UTIL ,     gauge, Decoder utilization (in %).
@@ -44,8 +46,9 @@ DCGM_FI_DEV_XID_ERRORS,              gauge,   Value of the last XID error encoun
 # DCGM_EXP_P2P_STATUS,         gauge,   Current NVLink P2P status per peer link.
 
 # Memory usage
-DCGM_FI_DEV_FB_FREE, gauge, Framebuffer memory free (in MiB).
-DCGM_FI_DEV_FB_USED, gauge, Framebuffer memory used (in MiB).
+#DCGM_FI_DEV_FB_FREE, gauge, Framebuffer memory free (in MiB).
+DCGM_FI_DEV_FB_USED, gauge, Framebuffer memory used (in MiB).,nvidia_gpu_memory_used_bytes, Memory used by the GPU device in bytes, 1048576
+DCGM_FI_DEV_FB_TOTAL, gauge, Frame buffer memory total (in MB)., nvidia_gpu_memory_total_bytes, Total memory of the GPU device in bytes, 1048576
 DCGM_FI_DEV_FB_RESERVED, gauge, Framebuffer memory reserved (in MiB).
 
 # ECC

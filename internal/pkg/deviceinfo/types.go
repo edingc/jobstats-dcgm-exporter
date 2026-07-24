@@ -54,6 +54,9 @@ type GPUInstanceInfo struct {
 	ProfileName      string
 	EntityId         uint
 	ComputeInstances []ComputeInstanceInfo
+	// Jobstats: MIG device UUID (MIG-<uuid>) collected from nvidia-smi, since
+	// DCGM does not expose it.
+	UUID string
 }
 
 type ComputeInstanceInfo struct {

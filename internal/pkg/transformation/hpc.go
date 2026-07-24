@@ -23,6 +23,8 @@ import (
 	sysOS "os"
 	"path"
 	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
@@ -55,7 +57,7 @@ func (p *hpcMapper) Name() string {
 	return "hpcMapper"
 }
 
-func (p *hpcMapper) Process(metrics collector.MetricsByCounter, _ deviceinfo.Provider) error {
+func (p *hpcMapper) Process(metrics collector.MetricsByCounter, sysInfo deviceinfo.Provider) error {
 	_, err := os.Stat(p.Config.HPCJobMappingDir)
 	if err != nil {
 		if os.IsNotExist(err) && p.missingDirectory {
@@ -74,6 +76,9 @@ func (p *hpcMapper) Process(metrics collector.MetricsByCounter, _ deviceinfo.Pro
 	}
 
 	gpuToJobMap := make(map[string][]string)
+
+	// Jobstats: device UUIDs (GPU-<uuid> or MIG-<uuid>) cached by job map key.
+	gpuUUIDs := make(map[string]string)
 
 	slog.Debug(fmt.Sprintf("HPC job mapping files: %#v", gpuFiles))
 
@@ -104,6 +109,33 @@ func (p *hpcMapper) Process(metrics collector.MetricsByCounter, _ deviceinfo.Pro
 
 			jobs, exists := gpuToJobMap[jobMapKey]
 
+			// Jobstats: derive the alias sample value from the counter's multiplier.
+			if metric.Counter.Multiplier > 1 {
+				if strings.Contains(metric.Value, ".") {
+					value, _ := strconv.ParseFloat(metric.Value, 64)
+					metric.AlterValue = fmt.Sprintf("%f", value*float64(metric.Counter.Multiplier))
+				} else {
+					value, _ := strconv.Atoi(metric.Value)
+					metric.AlterValue = fmt.Sprintf("%d", value*metric.Counter.Multiplier)
+				}
+			} else {
+				metric.AlterValue = metric.Value
+			}
+
+			// Jobstats: resolve the device UUID (MIG-<uuid> for MIG devices) and
+			// prefer job mapping files named by UUID over <GPU_ID> named files.
+			if _, ok := gpuUUIDs[jobMapKey]; !ok {
+				if metric.MigProfile != "" {
+					gpuUUIDs[jobMapKey] = FindMIGUUID(sysInfo, metric.GPU, metric.GPUInstanceID)
+				} else {
+					gpuUUIDs[jobMapKey] = metric.GPUUUID
+				}
+			}
+			metric.AlterUUID = gpuUUIDs[jobMapKey]
+			if uuidJobs, uuidExists := gpuToJobMap[metric.AlterUUID]; uuidExists {
+				jobs, exists = uuidJobs, uuidExists
+			}
+
 			if exists && len(jobs) != 0 {
 				for _, job := range jobs {
 					modifiedMetric, err := utils.DeepCopy(metric)
@@ -116,7 +148,18 @@ func (p *hpcMapper) Process(metrics collector.MetricsByCounter, _ deviceinfo.Pro
 						slog.Debug("modifiedMetric.Attributes is nil, making an empty map")
 						modifiedMetric.Attributes = make(map[string]string)
 					}
-					modifiedMetric.Attributes[hpcJobAttribute] = job
+					// Jobstats: a mapping line is either "jobid" or "jobid userid".
+					if strings.Contains(job, " ") {
+						jobUser := strings.Split(job, " ")
+						if len(jobUser) != 2 {
+							slog.Error(fmt.Sprintf("Invalid job+user %q for GPU %s", job, metric.GPU))
+							continue
+						}
+						modifiedMetric.Attributes[HpcJobAttribute] = jobUser[0]
+						modifiedMetric.Attributes[HpcUserAttribute] = jobUser[1]
+					} else {
+						modifiedMetric.Attributes[HpcJobAttribute] = job
+					}
 					modifiedMetrics = append(modifiedMetrics, modifiedMetric)
 				}
 			} else {
@@ -127,6 +170,42 @@ func (p *hpcMapper) Process(metrics collector.MetricsByCounter, _ deviceinfo.Pro
 	}
 
 	return nil
+}
+
+// FindMIGUUID returns the MIG device UUID (MIG-<uuid>) for the given GPU's MIG
+// instance, or "" when the instance cannot be resolved.
+func FindMIGUUID(sysInfo deviceinfo.Provider, gpu string, instanceID string) string {
+	if sysInfo == nil {
+		return ""
+	}
+
+	gpuID, err := strconv.ParseUint(gpu, 10, 32)
+	if err != nil {
+		slog.Error(fmt.Sprintf("Got metric with GPU id %s that is not a positive integer", gpu))
+		return ""
+	}
+	if uint(gpuID) >= sysInfo.GPUCount() {
+		slog.Error(fmt.Sprintf("Got metric with GPU id %s which is bigger than the number of GPUs %d",
+			gpu, sysInfo.GPUCount()))
+		return ""
+	}
+
+	migID, err := strconv.ParseUint(instanceID, 10, 32)
+	if err != nil {
+		slog.Error(fmt.Sprintf("Got metric for GPU #%s and MIG instance id %s that is not a positive integer",
+			gpu, instanceID))
+		return ""
+	}
+
+	for _, instance := range sysInfo.GPUs()[gpuID].GPUInstances {
+		if instance.Info.NvmlInstanceId == uint(migID) {
+			return instance.UUID
+		}
+	}
+
+	slog.Warn(fmt.Sprintf("Got metric for GPU #%s and MIG instance id %s that is not in the system info",
+		gpu, instanceID))
+	return ""
 }
 
 func readFile(path string) ([]string, error) {
@@ -148,6 +227,9 @@ func readFile(path string) ([]string, error) {
 	// job1
 	// job2
 	// job3
+	// or (Jobstats)
+	// jobid1 uid1
+	// jobid2 uid2
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		jobs = append(jobs, scanner.Text())
@@ -160,9 +242,10 @@ func readFile(path string) ([]string, error) {
 	return jobs, nil
 }
 
-// validGPUFile matches Slurm job mapping filenames: plain GPU IDs (e.g. "0", "1")
-// or MIG instance IDs in <GPU_ID>.<GPU_INSTANCE_ID> format (e.g. "2.0", "3.10").
-var validGPUFile = regexp.MustCompile(`^\d+(\.\d+)?$`)
+// validGPUFile matches Slurm job mapping filenames: plain GPU IDs (e.g. "0", "1"),
+// MIG instance IDs in <GPU_ID>.<GPU_INSTANCE_ID> format (e.g. "2.0", "3.10"), or
+// (Jobstats) device UUIDs (e.g. "GPU-8b4054a4-...", "MIG-2201f4b1-...").
+var validGPUFile = regexp.MustCompile(`^(\d+(\.\d+)?|(GPU|MIG)-[0-9a-fA-F-]+)$`)
 
 func getGPUFiles(dirPath string) ([]string, error) {
 	files, err := os.ReadDir(dirPath)

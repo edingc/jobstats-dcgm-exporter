@@ -58,8 +58,12 @@ func (e *EntityCollectorTuple) Collector() Collector {
 }
 
 type Metric struct {
-	Counter       counters.Counter        `json:"counter"`
-	Value         string                  `json:"value"`
+	Counter counters.Counter `json:"counter"`
+	Value   string           `json:"value"`
+	// Jobstats: alias sample value (Value scaled by the counter's multiplier) and
+	// device UUID override (MIG-<uuid> for MIG devices), set by the HPC mapper.
+	AlterValue    string                  `json:"alter_value,omitempty"`
+	AlterUUID     string                  `json:"alter_uuid,omitempty"`
 	GPU           string                  `json:"gpu,omitempty"`
 	GPUUUID       string                  `json:"gpu_uuid,omitempty"`
 	GPUDevice     string                  `json:"gpu_device,omitempty"`

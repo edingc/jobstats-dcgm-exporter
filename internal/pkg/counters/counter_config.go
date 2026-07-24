@@ -21,6 +21,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
@@ -126,6 +127,8 @@ func ReadCSVFile(filename string) ([][]string, error) {
 
 	r := csv.NewReader(file)
 	r.Comment = '#'
+	// Jobstats: rows may carry three extra alias fields, so allow mixed field counts.
+	r.FieldsPerRecord = -1
 	records, err := r.ReadAll()
 
 	return records, err
@@ -144,7 +147,22 @@ func ExtractCounters(records [][]string, c *appconfig.Config) (*CounterSet, erro
 			record[j] = strings.Trim(r, " ")
 		}
 
-		if len(record) != 3 {
+		// Jobstats: a record may declare a legacy alias metric through three
+		// extra fields: alias metric name, alias help text, and value multiplier.
+		var alterFieldName, alterHelp string
+		var multiplier int
+		switch len(record) {
+		case 3:
+		case 6:
+			alterFieldName = record[3]
+			alterHelp = record[4]
+			var err error
+			multiplier, err = strconv.Atoi(record[5])
+			if err != nil || multiplier < 1 {
+				return nil, fmt.Errorf("malformed CSV record; err: failed to parse line %d (`%v`), "+
+					"6th field must be a positive integer multiplier", i, record)
+			}
+		default:
 			return nil, fmt.Errorf("malformed CSV record; err: failed to parse line %d (`%v`), "+
 				"expected 3 fields", i,
 				record)
@@ -169,10 +187,13 @@ func ExtractCounters(records [][]string, c *appconfig.Config) (*CounterSet, erro
 			} else if expField != DCGMFIUnknown {
 				res.ExporterCounters = append(res.ExporterCounters,
 					Counter{
-						FieldID:   dcgm.Short(expField),
-						FieldName: record[0],
-						PromType:  record[1],
-						Help:      record[2],
+						FieldID:        dcgm.Short(expField),
+						FieldName:      record[0],
+						PromType:       record[1],
+						Help:           record[2],
+						AlterFieldName: alterFieldName,
+						AlterHelp:      alterHelp,
+						Multiplier:     multiplier,
 					})
 				continue
 			}
@@ -184,7 +205,15 @@ func ExtractCounters(records [][]string, c *appconfig.Config) (*CounterSet, erro
 		}
 
 		res.DCGMCounters = append(res.DCGMCounters,
-			Counter{FieldID: fieldID, FieldName: record[0], PromType: record[1], Help: record[2]})
+			Counter{
+				FieldID:        fieldID,
+				FieldName:      record[0],
+				PromType:       record[1],
+				Help:           record[2],
+				AlterFieldName: alterFieldName,
+				AlterHelp:      alterHelp,
+				Multiplier:     multiplier,
+			})
 	}
 
 	return &res, nil

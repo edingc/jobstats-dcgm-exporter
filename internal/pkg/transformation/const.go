@@ -25,7 +25,10 @@ const (
 	vgpuAttribute      = "vgpu"
 	podLabelPrefix     = "pod_label_"
 
-	hpcJobAttribute = "hpc_job"
+	// Jobstats: label names expected by Princeton's Jobstats tooling; upstream
+	// used a single hpc_job attribute here.
+	HpcJobAttribute  = "jobid"
+	HpcUserAttribute = "userid"
 
 	oldPodAttribute       = "pod_name"
 	oldNamespaceAttribute = "pod_namespace"

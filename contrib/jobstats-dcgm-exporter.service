@@ -1,0 +1,16 @@
+[Unit]
+Description=Prometheus NVIDIA GPU metrics exporter
+Documentation=https://github.com/NVIDIA/dcgm-exporter
+After=network.target
+
+[Service]
+EnvironmentFile=-/etc/default/jobstats-dcgm-exporter
+Restart=always
+User=prometheus
+ExecStart=/usr/bin/jobstats-dcgm-exporter $DCGM_EXPORTER_OPTS
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStopSec=20s
+SendSIGKILL=no
+
+[Install]
+WantedBy=multi-user.target

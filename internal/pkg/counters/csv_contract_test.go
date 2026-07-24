@@ -99,8 +99,9 @@ func readMetricContractRows(t *testing.T, path string, source string) []metricCo
 		if err != nil {
 			t.Fatalf("%s:%d: malformed metric row: %v", source, lineNo, err)
 		}
-		if len(record) != 3 {
-			t.Fatalf("%s:%d: expected 3 CSV fields, got %d: %v", source, lineNo, len(record), record)
+		// Jobstats: rows may carry three extra alias fields.
+		if len(record) != 3 && len(record) != 6 {
+			t.Fatalf("%s:%d: expected 3 or 6 CSV fields, got %d: %v", source, lineNo, len(record), record)
 		}
 
 		rows = append(rows, metricContractRow{record: record, lineNo: lineNo})

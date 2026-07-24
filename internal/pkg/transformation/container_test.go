@@ -70,14 +70,14 @@ func TestContainerMapperProcessAddsContainerMetricsForDistinctSamples(t *testing
 			GPUUUID:    "GPU-0",
 			GPUDevice:  "nvidia0",
 			Labels:     map[string]string{"xid": "42"},
-			Attributes: map[string]string{hpcJobAttribute: "job-1"},
+			Attributes: map[string]string{HpcJobAttribute: "job-1"},
 		},
 		{
 			GPU:        "0",
 			GPUUUID:    "GPU-0",
 			GPUDevice:  "nvidia0",
 			Labels:     map[string]string{"xid": "46"},
-			Attributes: map[string]string{hpcJobAttribute: "job-2"},
+			Attributes: map[string]string{HpcJobAttribute: "job-2"},
 		},
 	}}
 	mapper := &containerMapper{runtime: fakeContainerRuntime{byGPU: map[string][]containerInfo{
@@ -92,11 +92,11 @@ func TestContainerMapperProcessAddsContainerMetricsForDistinctSamples(t *testing
 	assert.NotContains(t, got[0].Attributes, containerAttribute)
 	assert.Equal(t, "trainer", got[1].Attributes[containerAttribute])
 	assert.Equal(t, "42", got[1].Labels["xid"])
-	assert.Equal(t, "job-1", got[1].Attributes[hpcJobAttribute])
+	assert.Equal(t, "job-1", got[1].Attributes[HpcJobAttribute])
 	assert.NotContains(t, got[2].Attributes, containerAttribute)
 	assert.Equal(t, "trainer", got[3].Attributes[containerAttribute])
 	assert.Equal(t, "46", got[3].Labels["xid"])
-	assert.Equal(t, "job-2", got[3].Attributes[hpcJobAttribute])
+	assert.Equal(t, "job-2", got[3].Attributes[HpcJobAttribute])
 }
 
 func TestContainerMapperProcessAddsMetricForEachContainerOnGPU(t *testing.T) {
@@ -182,7 +182,7 @@ func TestContainerMapperProcessSkipsRuntimeWithoutGPUInventory(t *testing.T) {
 func TestContainerMapperProcessPreservesAttributesAndAvoidsDuplicateLabels(t *testing.T) {
 	counter := counters.Counter{FieldID: 156, FieldName: "DCGM_FI_DEV_GPU_TEMP", PromType: "gauge"}
 	metrics := collector.MetricsByCounter{counter: []collector.Metric{
-		{GPU: "0", GPUUUID: "GPU-0", Attributes: map[string]string{hpcJobAttribute: "job-1"}},
+		{GPU: "0", GPUUUID: "GPU-0", Attributes: map[string]string{HpcJobAttribute: "job-1"}},
 		{GPU: "1", GPUUUID: "GPU-1", Attributes: map[string]string{containerAttribute: "existing"}},
 	}}
 	mapper := &containerMapper{runtime: fakeContainerRuntime{byGPU: map[string][]containerInfo{
@@ -195,7 +195,7 @@ func TestContainerMapperProcessPreservesAttributesAndAvoidsDuplicateLabels(t *te
 
 	got := metrics[counter]
 	require.Len(t, got, 3)
-	assert.Equal(t, "job-1", got[1].Attributes[hpcJobAttribute])
+	assert.Equal(t, "job-1", got[1].Attributes[HpcJobAttribute])
 	assert.Equal(t, "trainer", got[1].Attributes[containerAttribute])
 	assert.Equal(t, "existing", got[2].Attributes[containerAttribute])
 }

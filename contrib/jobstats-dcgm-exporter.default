@@ -1,0 +1,1 @@
+DCGM_EXPORTER_OPTS="--hpc-job-mapping-dir /run/gpustat"
