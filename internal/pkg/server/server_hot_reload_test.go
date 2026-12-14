@@ -18,6 +18,8 @@ package server
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -28,8 +30,34 @@ import (
 
 	mockdevicewatchlistmanager "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/devicewatchlistmanager"
 
+	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/registry"
 )
+
+func TestMetricsServerPrometheusSelection(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	manager := mockdevicewatchlistmanager.NewMockManager(ctrl)
+	config := &appconfig.Config{Address: ":0", MaxConcurrentScrapes: 16, DisablePrometheus: true}
+	server, cleanup, err := NewMetricsServer(config, manager, registry.NewRegistry())
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	request := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	response := httptest.NewRecorder()
+	server.server.Handler.ServeHTTP(response, request)
+	assert.Equal(t, http.StatusNotFound, response.Code)
+	response = httptest.NewRecorder()
+	server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NotContains(t, response.Body.String(), "./metrics")
+
+	server.SwapMetricsRuntime(registry.NewRegistry(), manager)
+	response = httptest.NewRecorder()
+	server.server.Handler.ServeHTTP(response, request)
+	assert.Equal(t, http.StatusNotFound, response.Code)
+	response = httptest.NewRecorder()
+	server.server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NotContains(t, response.Body.String(), "./metrics")
+}
 
 func TestMetricsServer_ClearRegistry(t *testing.T) {
 	t.Run("clears registry and returns old", func(t *testing.T) {
@@ -118,23 +146,6 @@ func TestMetricsServer_GetRegistry(t *testing.T) {
 
 		got := server.GetRegistry()
 		require.NotNil(t, got, "should return empty registry instead of nil")
-	})
-}
-
-func TestMetricsServer_ReloadInProgress(t *testing.T) {
-	t.Run("default is false", func(t *testing.T) {
-		server := &MetricsServer{}
-		assert.False(t, server.IsReloadInProgress())
-	})
-
-	t.Run("can be set and retrieved", func(t *testing.T) {
-		server := &MetricsServer{}
-
-		server.SetReloadInProgress(true)
-		assert.True(t, server.IsReloadInProgress())
-
-		server.SetReloadInProgress(false)
-		assert.False(t, server.IsReloadInProgress())
 	})
 }
 

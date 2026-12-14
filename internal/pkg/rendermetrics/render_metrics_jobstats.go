@@ -25,7 +25,6 @@ import (
 
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
-	"github.com/NVIDIA/dcgm-exporter/internal/pkg/transformation"
 )
 
 // Jobstats: legacy metrics compatible with Princeton's nvidia_gpu_prometheus_exporter.
@@ -85,7 +84,7 @@ func addAliasCounterMetrics(
 		return fmt.Errorf("invalid Prometheus metric name %q", aliasCounter.FieldName)
 	}
 
-	builder, err := metricFamilyBuilderFor(builders, aliasCounter, metricType)
+	builder, err := metricFamilyBuilderFor(builders, aliasCounter, metricType, len(aliased))
 	if err != nil {
 		return err
 	}
@@ -168,7 +167,7 @@ func addSlurmJobFamilies(
 
 	for _, counter := range countersForGroup {
 		for _, metric := range metrics[counter] {
-			jobID := metric.Attributes[transformation.HpcJobAttribute]
+			jobID := metric.Attributes[collector.JobstatsJobAttribute]
 			if jobID == "" {
 				continue
 			}
@@ -190,7 +189,7 @@ func addSlurmJobFamilies(
 				continue
 			}
 
-			userID := metric.Attributes[transformation.HpcUserAttribute]
+			userID := metric.Attributes[collector.JobstatsUserAttribute]
 			if err := identity.add("jobid", jobID); err != nil {
 				return fmt.Errorf("metric family %q: %w", slurmJobIDFamily, err)
 			}
@@ -204,7 +203,7 @@ func addSlurmJobFamilies(
 				FieldName: slurmJobIDFamily,
 				PromType:  "gauge",
 				Help:      slurmJobIDHelp,
-			}, dto.MetricType_GAUGE)
+			}, dto.MetricType_GAUGE, 1)
 			if err != nil {
 				return err
 			}
@@ -226,7 +225,7 @@ func addSlurmJobFamilies(
 				FieldName: slurmJobUIDFamily,
 				PromType:  "gauge",
 				Help:      slurmJobUIDHelp,
-			}, dto.MetricType_GAUGE)
+			}, dto.MetricType_GAUGE, 1)
 			if err != nil {
 				return err
 			}
@@ -308,6 +307,7 @@ func appendScalarSample(
 
 	builder.seen[signature] = struct{}{}
 	builder.family.Metric = append(builder.family.Metric, dtoMetric)
+	builder.signatures = append(builder.signatures, signature)
 
 	return nil
 }

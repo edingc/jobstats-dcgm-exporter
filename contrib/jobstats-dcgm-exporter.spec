@@ -3,7 +3,7 @@
 %global group prometheus
 
 Name:    jobstats-dcgm-exporter
-Version: 4.6.0_4.8.3_jobstats
+Version: 4.8.0_4.10.0_jobstats
 Release: 1%{?dist}
 Summary: NVIDIA GPU metrics exporter for Prometheus leveraging DCGM with Jobstats patches
 License: Apache2

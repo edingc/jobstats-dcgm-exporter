@@ -31,6 +31,8 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/devicewatchlistmanager"
 )
 
+// expCollector supplies shared windowed DCGM-event collection for exporter
+// counters such as XID and clock-event counts.
 type expCollector struct {
 	baseExpCollector
 	fieldValueParser func(val int64) []int64        // Function to parse the field value
@@ -39,87 +41,119 @@ type expCollector struct {
 	sourceFields     map[dcgm.Short]string          // Source DCGM fields backing this exporter counter
 }
 
+// getMetrics reads the current event window through the captured client and
+// turns its values into this exporter's metric family.
 func (c *expCollector) getMetrics() (MetricsByCounter, error) {
-	err := dcgmprovider.Client().UpdateAllFields()
+	err := c.dcgmClient().UpdateAllFields()
 	if err != nil {
 		return nil, err
 	}
 
-	mapEntityIDToValues := map[dcgm.GroupEntityPair]map[int64]int{}
-
-	window := time.Now().Add(-time.Duration(c.windowSize) * time.Millisecond)
-
-	for _, fieldGroup := range c.deviceWatchList.DeviceFieldGroups() {
-		for _, group := range c.deviceWatchList.DeviceGroups() {
-			values, _, err := dcgmprovider.Client().GetValuesSince(group, fieldGroup, window)
-			if err != nil {
-				return nil, err
-			}
-
-			for _, val := range values {
-				if val.Status == 0 {
-					// Check if the value is a DCGM blank/sentinel value and skip it
-					if isBlankValue(val) {
-						if isDebugLoggingEnabled() {
-							logBlankValueSkipped(
-								val.FieldID,
-								c.sourceFieldName(val.FieldID),
-								val.EntityGroupId,
-								val.EntityID,
-							)
-						}
-						continue
-					}
-
-					key := dcgm.GroupEntityPair{EntityGroupId: val.EntityGroupId, EntityId: val.EntityID}
-					if _, exists := mapEntityIDToValues[key]; !exists {
-						mapEntityIDToValues[key] = map[int64]int{}
-					}
-
-					for _, v := range c.fieldValueParser(val.Int64()) {
-						mapEntityIDToValues[key][v] += 1
-					}
-				}
-			}
-		}
+	observed := c.currentTime()
+	mapEntityIDToValues, err := c.countWindowValues(observed.Add(-time.Duration(c.windowSize) * time.Millisecond))
+	if err != nil {
+		return nil, err
 	}
 
-	monitoringInfo := devicemonitoring.GetMonitoredEntities(c.deviceWatchList.DeviceInfo())
+	monitoringInfo, err := c.deviceWatchList.MonitoredEntities()
+	if err != nil {
+		return nil, fmt.Errorf("list monitored entities: %w", err)
+	}
+
 	metrics := make(MetricsByCounter)
-	useOld := c.config.UseOldNamespace
 	uuid := "UUID"
-	if useOld {
+	if c.config.UseOldNamespace {
 		uuid = "uuid"
 	}
 	for _, mi := range monitoringInfo {
-		labels := map[string]string{windowSizeInMSLabel: fmt.Sprint(c.windowSize)}
+		labels := map[string]string{WindowSizeInMSLabel: fmt.Sprint(c.windowSize)}
 		if len(c.labelsCounters) > 0 && len(c.deviceWatchList.LabelDeviceFields()) > 0 {
 			err := c.getLabelsFromCounters(mi, labels)
 			if err != nil {
 				return nil, err
 			}
 		}
-		entityValues, exists := mapEntityIDToValues[mi.Entity]
-		if exists {
-			for entityValue, val := range entityValues {
-
-				metricValueLabels := maps.Clone(labels)
-				c.labelFiller(metricValueLabels, entityValue)
-
-				m := c.createMetric(metricValueLabels, mi, uuid, val)
-
-				metrics[c.counter] = append(metrics[c.counter], m)
-			}
-		} else {
-			// Create metric with Zero value if group (mapEntityIDToValues) is empty
-			m := c.createMetric(labels, mi, uuid, 0)
-			metrics[c.counter] = append(metrics[c.counter], m)
-		}
+		c.appendWindowMetrics(metrics, mi, uuid, labels, mapEntityIDToValues, observed.UnixMicro())
 	}
 
 	return metrics, nil
 }
 
+// countWindowValues counts, per entity, how often each parsed value appears
+// in every watched source since window.
+func (c *expCollector) countWindowValues(window time.Time) (map[dcgm.GroupEntityPair]map[int64]int, error) {
+	counts := map[dcgm.GroupEntityPair]map[int64]int{}
+	for _, binding := range c.watchBindings() {
+		values, _, err := c.dcgmClient().GetValuesSince(binding.Group, binding.FieldGroup, window)
+		if err != nil {
+			return nil, fmt.Errorf("read the event window of %s: %w", c.counter.FieldName, err)
+		}
+
+		c.accumulateWindowValues(counts, values)
+	}
+	return counts, nil
+}
+
+// accumulateWindowValues adds good, non-blank samples to counts.
+func (c *expCollector) accumulateWindowValues(counts map[dcgm.GroupEntityPair]map[int64]int, values []dcgm.FieldValue_v2) {
+	for _, val := range values {
+		if val.Status != 0 {
+			continue
+		}
+
+		if isBlankValue(val) {
+			if isDebugLoggingEnabled() {
+				logBlankValueSkipped(val.FieldID, c.sourceFieldName(val.FieldID), val.EntityGroupId, val.EntityID)
+			}
+			continue
+		}
+
+		key := dcgm.GroupEntityPair{EntityGroupId: val.EntityGroupId, EntityId: val.EntityID}
+		if _, exists := counts[key]; !exists {
+			counts[key] = map[int64]int{}
+		}
+		for _, v := range c.fieldValueParser(val.Int64()) {
+			counts[key][v]++
+		}
+	}
+}
+
+// appendWindowMetrics adds one metric per counted value of an entity, or a
+// zero metric when the entity has no parsed events in the window. timestamp
+// is the scrape's observation time in microseconds.
+func (c *expCollector) appendWindowMetrics(
+	metrics MetricsByCounter, mi devicemonitoring.Info, uuid string, labels map[string]string,
+	counts map[dcgm.GroupEntityPair]map[int64]int, timestamp int64,
+) {
+	entityValues := counts[mi.Entity]
+	if len(entityValues) == 0 {
+		m := c.createMetric(labels, mi, uuid, 0, c.deviceWatchList.DeviceInfo(), timestamp)
+		metrics[c.counter] = append(metrics[c.counter], m)
+		return
+	}
+
+	for entityValue, val := range entityValues {
+		metricValueLabels := maps.Clone(labels)
+		c.labelFiller(metricValueLabels, entityValue)
+		m := c.createMetric(metricValueLabels, mi, uuid, val, c.deviceWatchList.DeviceInfo(), timestamp)
+		metrics[c.counter] = append(metrics[c.counter], m)
+	}
+}
+
+// countSource returns the DCGM field an exporter count family reads and the
+// field name used in configuration and logs. The total family of the same
+// events reads the same field, so its collector looks up the count family.
+func countSource(countFamily string) (counters.CountSource, error) {
+	source, ok := counters.CountSourceOf(countFamily)
+	if !ok {
+		return counters.CountSource{}, fmt.Errorf("%s has no DCGM source field", countFamily)
+	}
+
+	return source, nil
+}
+
+// sourceFieldName returns the configured name of a source field, then a
+// label-field name, then "unknown".
 func (c *expCollector) sourceFieldName(fieldID dcgm.Short) string {
 	if fieldName, ok := c.sourceFields[fieldID]; ok {
 		return fieldName
@@ -128,8 +162,28 @@ func (c *expCollector) sourceFieldName(fieldID dcgm.Short) string {
 	return counterFieldNameOrUnknown(c.labelsCounters, fieldID)
 }
 
-// newExpCollector is a constructor for the expCollector
+// newExpCollector preserves the compatibility constructor for callers that
+// use the process client. Factory-created collectors use newExpCollectorWithClient.
 func newExpCollector(
+	labelsCounters []counters.Counter,
+	hostname string,
+	config *appconfig.Config,
+	deviceWatchList devicewatchlistmanager.WatchList,
+) (expCollector, error) {
+	return newExpCollectorWithClient(
+		dcgmprovider.Client(),
+		labelsCounters,
+		hostname,
+		config,
+		deviceWatchList,
+	)
+}
+
+// newExpCollectorWithClient creates the common exporter-counter implementation
+// with the client that owns its watches and later DCGM reads. The receiving
+// family owns the collector only after all watches are installed successfully.
+func newExpCollectorWithClient(
+	client dcgmprovider.DCGM,
 	labelsCounters []counters.Counter,
 	hostname string,
 	config *appconfig.Config,
@@ -137,6 +191,7 @@ func newExpCollector(
 ) (expCollector, error) {
 	collector := expCollector{
 		baseExpCollector: baseExpCollector{
+			client:          client,
 			deviceWatchList: deviceWatchList,
 			hostname:        hostname,
 			config:          config,
@@ -147,17 +202,19 @@ func newExpCollector(
 			return []int64{val}
 		},
 		labelFiller: func(metricValueLabels map[string]string, entityValue int64) {
-			// This function is intentionally left blank
+			// No-op default. Windowed collectors replace labelFiller to add their
+			// xid or clock_event label; cumulative collectors do not use it.
 		},
 	}
 
 	var err error
 
-	collector.cleanups, err = collector.deviceWatchList.Watch()
+	watchResult, err := collector.deviceWatchList.Watch()
 	if err != nil {
 		slog.Warn(fmt.Sprintf("Failed to watch metrics: %s", err))
-		return expCollector{}, err
+		return expCollector{}, fmt.Errorf("watch exporter metrics: %w", err)
 	}
+	collector.watchResult = watchResult
 
 	return collector, nil
 }

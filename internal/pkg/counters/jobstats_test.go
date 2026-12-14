@@ -22,8 +22,6 @@ import (
 	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 )
 
 // Jobstats: six-field records declare a legacy alias metric (name, help, multiplier).
@@ -113,7 +111,7 @@ func TestExtractCounters_JobstatsAliasRecords(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ExtractCounters(tt.records, &appconfig.Config{CollectDCP: false})
+			got, err := ExtractCounters(tt.records, DCPCapabilities{})
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)

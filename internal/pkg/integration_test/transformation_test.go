@@ -45,6 +45,8 @@ const (
 // TestProcessPodMapper tests the pod mapper transformation.
 // This test is isolated from collector tests - it creates its own fake GPU and mock metrics.
 func TestProcessPodMapper(t *testing.T) {
+	t.Setenv("DCGM_ENABLE_INJECTION_APIS", "1")
+
 	testutils.RequireLinux(t)
 
 	tmpDir, cleanup := testutils.CreateTmpDir(t)
@@ -58,7 +60,7 @@ func TestProcessPodMapper(t *testing.T) {
 		DCGMLogLevel:  "DEBUG",
 		UseFakeGPUs:   true,
 	}
-	dcgmprovider.Initialize(config)
+	require.NoError(t, dcgmprovider.Initialize(config))
 	defer dcgmprovider.Client().Cleanup()
 
 	// Create a fake GPU for this test
@@ -106,6 +108,7 @@ func TestProcessPodMapper(t *testing.T) {
 		KubernetesGPUIdType:       appconfig.GPUUID,
 		PodResourcesKubeletSocket: socketPath,
 	})
+	defer podMapper.Stop()
 
 	// Create deviceInfo provider restricted to our fake GPU
 	deviceInfo, err := deviceinfo.Initialize(

@@ -17,159 +17,187 @@
 package transformation
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
-	sysOS "os"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/NVIDIA/go-dcgm/pkg/dcgm"
+
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/logging"
-	"github.com/NVIDIA/dcgm-exporter/internal/pkg/utils"
 )
 
+// hpcMapper copies GPU samples for jobs named by files in the configured directory.
 type hpcMapper struct {
-	Config           *appconfig.Config
-	missingDirectory bool
+	Config              *appconfig.Config
+	unavailableWarnings warningLimiter
 }
 
+// newHPCMapper creates the mapper. A directory that is missing or unreadable
+// is not an error: Process checks it on every scrape, warns at most every few
+// minutes, and uses the directory once it can be read.
 func newHPCMapper(c *appconfig.Config) *hpcMapper {
 	slog.Info(fmt.Sprintf("HPC job mapping is enabled and watch for the %q directory", c.HPCJobMappingDir))
-	_, err := os.Stat(c.HPCJobMappingDir)
-	missingDirectory := false
-	if err != nil && os.IsNotExist(err) {
-		missingDirectory = true
-		slog.Error(fmt.Sprintf("HPC job mapping file directory '%s' not found on initialization.",
-			c.HPCJobMappingDir), slog.String(logging.ErrorKey, err.Error()))
-	}
-	return &hpcMapper{
-		Config:           c,
-		missingDirectory: missingDirectory,
-	}
+	return &hpcMapper{Config: c}
 }
 
+// Name identifies the HPC transform in logs and tests.
 func (p *hpcMapper) Name() string {
 	return "hpcMapper"
 }
 
+// warnUnavailable logs that the mapping directory or one of its files cannot be
+// read, at most once per interval, because the failure repeats on every scrape.
+func (p *hpcMapper) warnUnavailable(location string, err error) {
+	if !p.unavailableWarnings.allowFor(location) {
+		return
+	}
+
+	slog.Warn(fmt.Sprintf("HPC job mapping '%s' is not usable; job labels are missing for it until it is. "+
+		"The exporter keeps checking.", location), slog.String(logging.ErrorKey, err.Error()))
+}
+
+// Process copies samples per mapped job and keeps samples without a job mapping.
+// Jobstats: it also sets each sample's alias value and device UUID, and prefers
+// a mapping file named by device UUID over one named by GPU index.
 func (p *hpcMapper) Process(metrics collector.MetricsByCounter, sysInfo deviceinfo.Provider) error {
-	_, err := os.Stat(p.Config.HPCJobMappingDir)
-	if err != nil {
-		if os.IsNotExist(err) && p.missingDirectory {
-			return nil
-		}
-		slog.Error(fmt.Sprintf("Unable to access HPC job mapping file directory '%s' - directory not found. Ignoring.",
-			p.Config.HPCJobMappingDir), slog.String(logging.ErrorKey, err.Error()))
+	// Jobstats: resolve device UUIDs first so UUID-named mapping files are read.
+	uuids := jobstatsDeviceUUIDs(metrics, sysInfo)
+
+	gpuToJobMap, ok := p.readJobMapping(metrics, uuids)
+	if !ok {
 		return nil
-	} else {
-		p.missingDirectory = false
 	}
-
-	gpuFiles, err := getGPUFiles(p.Config.HPCJobMappingDir)
-	if err != nil {
-		return err
-	}
-
-	gpuToJobMap := make(map[string][]string)
-
-	// Jobstats: device UUIDs (GPU-<uuid> or MIG-<uuid>) cached by job map key.
-	gpuUUIDs := make(map[string]string)
-
-	slog.Debug(fmt.Sprintf("HPC job mapping files: %#v", gpuFiles))
-
-	for _, gpuFileName := range gpuFiles {
-		jobs, err := readFile(path.Join(p.Config.HPCJobMappingDir, gpuFileName))
-		if err != nil {
-			return err
-		}
-
-		if _, exist := gpuToJobMap[gpuFileName]; !exist {
-			gpuToJobMap[gpuFileName] = []string{}
-		}
-		gpuToJobMap[gpuFileName] = append(gpuToJobMap[gpuFileName], jobs...)
-	}
-
-	slog.Debug(fmt.Sprintf("GPU to job mapping: %+v", gpuToJobMap))
 
 	for counter := range metrics {
 		var modifiedMetrics []collector.Metric
+
 		for _, metric := range metrics[counter] {
+			key := hpcJobMapKey(metric)
+			metric.AlterValue = jobstatsAliasValue(metric)
+			metric.AlterUUID = uuids[key]
 
-			var jobMapKey string
-			if metric.MigProfile != "" {
-				jobMapKey = fmt.Sprintf("%s.%s", metric.GPU, metric.GPUInstanceID)
-			} else {
-				jobMapKey = metric.GPU
-			}
-
-			jobs, exists := gpuToJobMap[jobMapKey]
-
-			// Jobstats: derive the alias sample value from the counter's multiplier.
-			if metric.Counter.Multiplier > 1 {
-				if strings.Contains(metric.Value, ".") {
-					value, _ := strconv.ParseFloat(metric.Value, 64)
-					metric.AlterValue = fmt.Sprintf("%f", value*float64(metric.Counter.Multiplier))
-				} else {
-					value, _ := strconv.Atoi(metric.Value)
-					metric.AlterValue = fmt.Sprintf("%d", value*metric.Counter.Multiplier)
-				}
-			} else {
-				metric.AlterValue = metric.Value
-			}
-
-			// Jobstats: resolve the device UUID (MIG-<uuid> for MIG devices) and
-			// prefer job mapping files named by UUID over <GPU_ID> named files.
-			if _, ok := gpuUUIDs[jobMapKey]; !ok {
-				if metric.MigProfile != "" {
-					gpuUUIDs[jobMapKey] = FindMIGUUID(sysInfo, metric.GPU, metric.GPUInstanceID)
-				} else {
-					gpuUUIDs[jobMapKey] = metric.GPUUUID
-				}
-			}
-			metric.AlterUUID = gpuUUIDs[jobMapKey]
+			jobs := gpuToJobMap[key]
 			if uuidJobs, uuidExists := gpuToJobMap[metric.AlterUUID]; uuidExists {
-				jobs, exists = uuidJobs, uuidExists
+				jobs = uuidJobs
+			}
+			if len(jobs) == 0 {
+				modifiedMetrics = append(modifiedMetrics, metric)
+				continue
 			}
 
-			if exists && len(jobs) != 0 {
-				for _, job := range jobs {
-					modifiedMetric, err := utils.DeepCopy(metric)
-					if err != nil {
-						slog.Error(fmt.Sprintf("Can not create deepCopy for the value: %v", metric),
-							slog.String(logging.ErrorKey, err.Error()))
-						continue
-					}
-					if modifiedMetric.Attributes == nil {
-						slog.Debug("modifiedMetric.Attributes is nil, making an empty map")
-						modifiedMetric.Attributes = make(map[string]string)
-					}
-					// Jobstats: a mapping line is either "jobid" or "jobid userid".
-					if strings.Contains(job, " ") {
-						jobUser := strings.Split(job, " ")
-						if len(jobUser) != 2 {
-							slog.Error(fmt.Sprintf("Invalid job+user %q for GPU %s", job, metric.GPU))
-							continue
-						}
-						modifiedMetric.Attributes[HpcJobAttribute] = jobUser[0]
-						modifiedMetric.Attributes[HpcUserAttribute] = jobUser[1]
-					} else {
-						modifiedMetric.Attributes[HpcJobAttribute] = job
-					}
-					modifiedMetrics = append(modifiedMetrics, modifiedMetric)
+			for _, job := range jobs {
+				// Jobstats: a mapping line holds a job ID and at most one user ID.
+				if len(strings.Fields(job)) > 2 {
+					slog.Error(fmt.Sprintf("Invalid job+user %q for GPU %s", job, metric.GPU))
+					continue
 				}
-			} else {
-				modifiedMetrics = append(modifiedMetrics, metric)
+				modifiedMetrics = append(modifiedMetrics, metricWithHPCJob(metric, job))
 			}
 		}
+
 		metrics[counter] = modifiedMetrics
 	}
 
 	return nil
+}
+
+// readJobMapping opens the directory once and reads only the files named after
+// the GPUs and MIG instances in metrics, and (Jobstats) after their device
+// UUIDs. It reports false, after a rate-limited warning, when the directory
+// cannot be opened, so the scrape goes on without job labels. A missing file or
+// a directory is skipped quietly; an unsafe or invalid file warns and only
+// leaves its own GPU without labels. A UUID-named file is in the result only
+// when it was read, so its presence can take priority over the index file.
+func (p *hpcMapper) readJobMapping(metrics collector.MetricsByCounter, uuids map[string]string) (map[string][]string, bool) {
+	dir := p.Config.HPCJobMappingDir
+
+	directory, err := openMappingDirectory(dir)
+	if err != nil {
+		p.warnUnavailable(dir, err)
+		return nil, false
+	}
+	defer directory.Close()
+
+	gpuToJobMap := make(map[string][]string)
+	for _, samples := range metrics {
+		for _, metric := range samples {
+			name := hpcJobMapKey(metric)
+			if _, seen := gpuToJobMap[name]; seen || !validGPUFile.MatchString(name) {
+				continue
+			}
+
+			jobs, err := readMappingAt(directory, name, p.Config)
+			gpuToJobMap[name] = jobs
+
+			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errMappingIsDirectory) {
+				p.warnUnavailable(path.Join(dir, name), err)
+			}
+		}
+	}
+
+	// Jobstats: read UUID-named files, keeping only those that were read.
+	for _, uuid := range uuids {
+		if _, seen := gpuToJobMap[uuid]; seen || !validGPUFile.MatchString(uuid) {
+			continue
+		}
+
+		jobs, err := readMappingAt(directory, uuid, p.Config)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errMappingIsDirectory) {
+				p.warnUnavailable(path.Join(dir, uuid), err)
+			}
+			continue
+		}
+		gpuToJobMap[uuid] = jobs
+	}
+
+	return gpuToJobMap, true
+}
+
+// jobstatsDeviceUUIDs maps each job file key in metrics to its device UUID:
+// the MIG device UUID for a MIG sample, the GPU UUID otherwise. A MIG instance
+// whose UUID cannot be resolved maps to "".
+func jobstatsDeviceUUIDs(metrics collector.MetricsByCounter, sysInfo deviceinfo.Provider) map[string]string {
+	uuids := make(map[string]string)
+	for _, samples := range metrics {
+		for _, metric := range samples {
+			key := hpcJobMapKey(metric)
+			if _, seen := uuids[key]; seen {
+				continue
+			}
+
+			if metric.MigProfile != "" {
+				uuids[key] = FindMIGUUID(sysInfo, metric.GPU, metric.GPUInstanceID)
+			} else {
+				uuids[key] = metric.GPUUUID
+			}
+		}
+	}
+
+	return uuids
+}
+
+// jobstatsAliasValue returns the sample value scaled by the counter's alias
+// multiplier. A value that does not parse as a number is returned unchanged.
+func jobstatsAliasValue(metric collector.Metric) string {
+	if metric.Counter.Multiplier <= 1 {
+		return metric.Value
+	}
+
+	value, err := strconv.ParseFloat(metric.Value, 64)
+	if err != nil {
+		return metric.Value
+	}
+
+	return strconv.FormatFloat(value*float64(metric.Counter.Multiplier), 'f', -1, 64)
 }
 
 // FindMIGUUID returns the MIG device UUID (MIG-<uuid>) for the given GPU's MIG
@@ -208,73 +236,50 @@ func FindMIGUUID(sysInfo deviceinfo.Provider, gpu string, instanceID string) str
 	return ""
 }
 
-func readFile(path string) ([]string, error) {
-	var jobs []string
-
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
+// hpcJobMapKey is the job file name that applies to a metric: the GPU, or the
+// GPU and instance for a MIG sample.
+func hpcJobMapKey(metric collector.Metric) string {
+	if metric.MigProfile != "" {
+		return fmt.Sprintf("%s.%s", metric.GPU, metric.GPUInstanceID)
 	}
-	defer func(file *sysOS.File) {
-		err := file.Close()
-		if err != nil {
-			slog.Error(fmt.Sprintf("Failed for close the file: %s", file.Name()),
-				slog.String(logging.ErrorKey, err.Error()))
-		}
-	}(file)
+	return metric.GPU
+}
 
-	// Example of the expected file format:
-	// job1
-	// job2
-	// job3
-	// or (Jobstats)
-	// jobid1 uid1
-	// jobid2 uid2
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		jobs = append(jobs, scanner.Text())
+// metricWithHPCJob copies a sample and labels the copy with one job.
+// Jobstats: a mapping line is either "jobid" or "jobid userid"; the second form
+// also sets the userid attribute.
+func metricWithHPCJob(metric collector.Metric, job string) collector.Metric {
+	modified := cloneMetric(metric)
+	if modified.Attributes == nil {
+		slog.Debug("modifiedMetric.Attributes is nil, making an empty map")
+		modified.Attributes = make(map[string]string)
+	}
+	preserveHPCJobPodLabel(&modified)
+
+	fields := strings.Fields(job)
+	modified.Attributes[hpcJobAttribute] = fields[0]
+	if len(fields) == 2 {
+		modified.Attributes[HpcUserAttribute] = fields[1]
+	}
+	return modified
+}
+
+// preserveHPCJobPodLabel renames a Kubernetes pod label that would collide
+// with the scheduler-owned hpc_job attribute added by this transform. FE_GPU
+// is intentional: the generated pod_label_hpc_job[_conflictN] names do not
+// overlap static built-ins of any supported group, and GPU rules also protect
+// the configurable UUID label. Revisit the group if the fallback base changes.
+func preserveHPCJobPodLabel(metric *collector.Metric) {
+	value, exists := metric.Labels[hpcJobAttribute]
+	if !exists {
+		return
 	}
 
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-
-	return jobs, nil
+	delete(metric.Labels, hpcJobAttribute)
+	metric.Labels[availablePodLabelName(*metric, dcgm.FE_GPU, hpcJobAttribute)] = value
 }
 
 // validGPUFile matches Slurm job mapping filenames: plain GPU IDs (e.g. "0", "1"),
 // MIG instance IDs in <GPU_ID>.<GPU_INSTANCE_ID> format (e.g. "2.0", "3.10"), or
 // (Jobstats) device UUIDs (e.g. "GPU-8b4054a4-...", "MIG-2201f4b1-...").
 var validGPUFile = regexp.MustCompile(`^(\d+(\.\d+)?|(GPU|MIG)-[0-9a-fA-F-]+)$`)
-
-func getGPUFiles(dirPath string) ([]string, error) {
-	files, err := os.ReadDir(dirPath)
-	if err != nil {
-		return nil, err
-	}
-
-	slog.Debug(fmt.Sprintf("hpc mapper: %d files in the %q found", len(files), dirPath))
-
-	var mappingFiles []string
-
-	for _, file := range files {
-		finfo, err := file.Info()
-		if err != nil {
-			slog.Warn(fmt.Sprintf("HPC mapper: can not get file info for the %s file.", file.Name()))
-			continue // Skip files that we can't read
-		}
-
-		if finfo.IsDir() {
-			slog.Debug(fmt.Sprintf("HPC mapper: the %q file is directory", file.Name()))
-			continue // Skip directories
-		}
-
-		if !validGPUFile.MatchString(file.Name()) {
-			slog.Debug(fmt.Sprintf("HPC mapper: file %q name doesn't match with <GPU_ID> or <GPU_ID>.<GPU_INSTANCE_ID> convention", file.Name()))
-			continue
-		}
-		mappingFiles = append(mappingFiles, file.Name())
-	}
-
-	return mappingFiles, nil
-}

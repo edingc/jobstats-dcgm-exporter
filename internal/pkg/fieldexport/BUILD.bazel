@@ -1,0 +1,29 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "fieldexport",
+    srcs = ["policy.go"],
+    importpath = "github.com/NVIDIA/dcgm-exporter/internal/pkg/fieldexport",
+    visibility = ["//:__subpackages__"],
+    deps = ["@com_github_nvidia_go_dcgm//pkg/dcgm"],
+)
+
+go_test(
+    name = "fieldexport_test",
+    srcs = [
+        "go_dcgm_fields_test.go",
+        "policy_test.go",
+    ],
+    data = [
+        "testdata/go_dcgm_fields.csv",
+        "@com_github_nvidia_go_dcgm//pkg/dcgm:const_fields.go",
+    ],
+    embed = [":fieldexport"],
+    env = {
+        "GO_DCGM_CONST_FIELDS_RLOCATION": "$(rlocationpath @com_github_nvidia_go_dcgm//pkg/dcgm:const_fields.go)",
+    },
+    deps = [
+        "//internal/pkg/dcgmfieldfile",
+        "@com_github_nvidia_go_dcgm//pkg/dcgm",
+    ],
+)

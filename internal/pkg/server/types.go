@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/exporter-toolkit/web"
 
@@ -30,10 +31,16 @@ import (
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/transformation"
 )
 
+// MetricsServer serves one published registry and reports terminal serving
+// failures to the command layer. buildRegistry and reload code update its
+// registry/topology pair while Run owns the HTTP server lifetime.
 type MetricsServer struct {
 	sync.RWMutex
 
 	server                 *http.Server
+	healthServer           *http.Server
+	healthAddress          atomic.Pointer[string]
+	metricsServing         atomic.Bool
 	webConfig              *web.FlagConfig
 	metrics                string
 	registry               atomic.Pointer[registry.Registry]
@@ -41,6 +48,17 @@ type MetricsServer struct {
 	transformations        []transformation.Transform
 	deviceWatchListManager devicewatchlistmanager.Manager
 	fileDumper             *debug.FileDumper
+	scrapes                *scrapeCoordinator
+	exporterMetrics        *exporterMetrics
+	terminalErrors         chan error
+	terminalErrorOnce      sync.Once
+	terminalErrorMu        sync.Mutex
+	terminalError          error
 
-	reloadInProgress atomic.Bool
+	// Probe state is protected by the server lock; the reader itself returns cached runtime state.
+	runtimeStatusReader func() RuntimeStatus
+	now                 func() time.Time
+	watchesInstalledAt  time.Time
+	readinessInterval   time.Duration
+	registryWarmed      bool
 }

@@ -36,20 +36,43 @@ import (
 )
 
 /*
-* The goal here is to get to the following format:
+* GPU samples use the following shape (the UUID label is configurable):
 * ```
 * # HELP FIELD_ID HELP_MSG
 * # TYPE FIELD_ID PROM_TYPE
-* FIELD_ID{gpu="GPU_INDEX_0",uuid="GPU_UUID", attr...} VALUE
-* FIELD_ID{gpu="GPU_INDEX_N",uuid="GPU_UUID", attr...} VALUE
+* FIELD_ID{gpu="GPU_INDEX_0",UUID="GPU_UUID", attr...} VALUE
+* FIELD_ID{gpu="GPU_INDEX_N",UUID="GPU_UUID", attr...} VALUE
 * ...
 * ```
  */
 
 // metricFamilyBuilder keeps one Prometheus family plus the sample signatures already added to it.
 type metricFamilyBuilder struct {
-	family *dto.MetricFamily
-	seen   map[string]struct{}
+	family     *dto.MetricFamily
+	signatures []string
+	seen       map[string]struct{}
+}
+
+// metricFamilySamples sorts family samples and their label signatures together.
+type metricFamilySamples struct {
+	metrics    []*dto.Metric
+	signatures []string
+}
+
+// Len reports the number of samples in the sortable family.
+func (s metricFamilySamples) Len() int {
+	return len(s.metrics)
+}
+
+// Less orders samples by their canonical label signatures.
+func (s metricFamilySamples) Less(i, j int) bool {
+	return s.signatures[i] < s.signatures[j]
+}
+
+// Swap keeps a sample paired with its signature while sorting.
+func (s metricFamilySamples) Swap(i, j int) {
+	s.metrics[i], s.metrics[j] = s.metrics[j], s.metrics[i]
+	s.signatures[i], s.signatures[j] = s.signatures[j], s.signatures[i]
 }
 
 // Render writes all metric groups as Prometheus text exposition.
@@ -90,11 +113,9 @@ func Render(
 
 	for _, name := range names {
 		builder := builders[name]
-		sort.SliceStable(builder.family.Metric, func(i, j int) bool {
-			left := labelSignature(builder.family.Metric[i].Label)
-			right := labelSignature(builder.family.Metric[j].Label)
-
-			return left < right
+		sort.Stable(metricFamilySamples{
+			metrics:    builder.family.Metric,
+			signatures: builder.signatures,
 		})
 
 		if _, err := expfmt.MetricFamilyToText(w, builder.family); err != nil {
@@ -121,7 +142,7 @@ func addGroup(
 	metrics collector.MetricsByCounter,
 ) error {
 	switch group {
-	case dcgm.FE_GPU, dcgm.FE_SWITCH, dcgm.FE_LINK, dcgm.FE_CPU, dcgm.FE_CPU_CORE:
+	case dcgm.FE_NONE, dcgm.FE_GPU, dcgm.FE_SWITCH, dcgm.FE_LINK, dcgm.FE_CPU, dcgm.FE_CPU_CORE:
 	default:
 
 		return fmt.Errorf("unexpected group: %s", group.String())
@@ -174,7 +195,7 @@ func addCounterMetrics(
 		return fmt.Errorf("invalid Prometheus metric name %q", counter.FieldName)
 	}
 
-	builder, err := metricFamilyBuilderFor(builders, counter, metricType)
+	builder, err := metricFamilyBuilderFor(builders, counter, metricType, len(metrics))
 	if err != nil {
 		return err
 	}
@@ -192,6 +213,7 @@ func addCounterMetrics(
 
 		builder.seen[signature] = struct{}{}
 		builder.family.Metric = append(builder.family.Metric, dtoMetric)
+		builder.signatures = append(builder.signatures, signature)
 	}
 
 	// Jobstats: counters configured with an alias render a second legacy family.
@@ -207,6 +229,7 @@ func metricFamilyBuilderFor(
 	builders map[string]*metricFamilyBuilder,
 	counter counters.Counter,
 	metricType dto.MetricType,
+	metricCount int,
 ) (*metricFamilyBuilder, error) {
 	if !utf8.ValidString(counter.Help) {
 		return nil, fmt.Errorf("metric family %q has invalid UTF-8 HELP text", counter.FieldName)
@@ -228,13 +251,15 @@ func metricFamilyBuilderFor(
 	}
 
 	family := &dto.MetricFamily{
-		Name: stringPtr(counter.FieldName),
-		Help: stringPtr(counter.Help),
-		Type: metricTypePtr(metricType),
+		Name:   stringPtr(counter.FieldName),
+		Help:   stringPtr(counter.Help),
+		Type:   metricTypePtr(metricType),
+		Metric: make([]*dto.Metric, 0, metricCount),
 	}
 	builders[counter.FieldName] = &metricFamilyBuilder{
-		family: family,
-		seen:   map[string]struct{}{},
+		family:     family,
+		signatures: make([]string, 0, metricCount),
+		seen:       make(map[string]struct{}, metricCount),
 	}
 
 	return builders[counter.FieldName], nil
@@ -327,6 +352,12 @@ func metricLabels(
 
 	// Preserve the historical label names for each DCGM entity group.
 	switch group {
+	case dcgm.FE_NONE:
+		if metric.Hostname != "" {
+			if err := builder.add("hostname", metric.Hostname); err != nil {
+				return nil, err
+			}
+		}
 	case dcgm.FE_GPU:
 		if err := builder.add("gpu", metric.GPU); err != nil {
 			return nil, err
@@ -334,7 +365,7 @@ func metricLabels(
 
 		// Jobstats: MIG devices report their MIG UUID when the HPC mapper
 		// resolved one.
-		if err := builder.add(metric.UUID, jobstatsUUID(metric)); err != nil {
+		if err := builder.add(metric.SelectedUUIDLabelName(), jobstatsUUID(metric)); err != nil {
 			return nil, err
 		}
 
@@ -356,6 +387,12 @@ func metricLabels(
 			}
 
 			if err := builder.add("GPU_I_ID", metric.GPUInstanceID); err != nil {
+				return nil, err
+			}
+		}
+
+		if metric.GPUComputeInstanceID != "" {
+			if err := builder.add("GPU_CI_ID", metric.GPUComputeInstanceID); err != nil {
 				return nil, err
 			}
 		}
@@ -432,7 +469,11 @@ func metricLabels(
 			}
 		}
 	case dcgm.FE_CPU:
-		if err := builder.add("cpu", metric.GPU); err != nil {
+		cpu := metric.CPU
+		if cpu == "" {
+			cpu = metric.GPU
+		}
+		if err := builder.add("cpu", cpu); err != nil {
 			return nil, err
 		}
 
@@ -448,11 +489,19 @@ func metricLabels(
 			}
 		}
 	case dcgm.FE_CPU_CORE:
-		if err := builder.add("cpucore", metric.GPU); err != nil {
+		cpu := metric.CPU
+		if cpu == "" {
+			cpu = metric.GPUDevice
+		}
+		core := metric.CPUCore
+		if core == "" {
+			core = metric.GPU
+		}
+		if err := builder.add("cpucore", core); err != nil {
 			return nil, err
 		}
 
-		if err := builder.add("cpu", metric.GPUDevice); err != nil {
+		if err := builder.add("cpu", cpu); err != nil {
 			return nil, err
 		}
 

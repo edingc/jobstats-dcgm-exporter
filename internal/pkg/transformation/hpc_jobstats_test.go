@@ -17,7 +17,8 @@ package transformation
 
 import (
 	"cmp"
-	"io/fs"
+	stdos "os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -26,61 +27,40 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	mockos "github.com/NVIDIA/dcgm-exporter/internal/mocks/pkg/os"
-	"github.com/NVIDIA/dcgm-exporter/internal/pkg/appconfig"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/collector"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/counters"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/deviceinfo"
-	osinterface "github.com/NVIDIA/dcgm-exporter/internal/pkg/os"
 	"github.com/NVIDIA/dcgm-exporter/internal/pkg/testutils"
 )
 
 const (
 	testGPU0UUID = "GPU-8b4054a4-c830-20d4-1111-222222222222"
 	testGPU1UUID = "GPU-d6dd33b9-e50e-997c-f303-c8f7312fa498"
+	testGPU2UUID = "GPU-0a0b0c0d-0000-1111-2222-333333333333"
 	testMIGUUID  = "MIG-2201f4b1-a001-5ae1-87df-c6ef1d8adfab"
 )
+
+// writeMappingFiles writes each name/content pair into dir as a job mapping file.
+func writeMappingFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+
+	for name, content := range files {
+		require.NoError(t, stdos.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+}
 
 // Jobstats: mapping files may carry "jobid userid" lines, be named by device
 // UUID, and the mapper computes alias values/UUIDs for the legacy metrics.
 func TestHPCProcessJobstats(t *testing.T) {
-	realOS := osinterface.RealOS{}
 	ctrl := gomock.NewController(t)
-	mOS := mockos.NewMockOS(ctrl)
-
-	mappingDir := "/run/gpustat"
-	fileContents := map[string]string{
+	mappingDir := t.TempDir()
+	writeMappingFiles(t, mappingDir, map[string]string{
 		"0":          "1001 500\n",
 		testGPU1UUID: "2002\n",
+		"1":          "9999\n",
 		testMIGUUID:  "3003 600\n",
-	}
-
-	var dirEntries []fs.DirEntry
-	for name, content := range fileContents {
-		mFileInfo := mockos.NewMockFileInfo(ctrl)
-		mFileInfo.EXPECT().IsDir().Return(false).AnyTimes()
-
-		mDirEntry := mockos.NewMockDirEntry(ctrl)
-		mDirEntry.EXPECT().Info().Return(mFileInfo, nil).AnyTimes()
-		mDirEntry.EXPECT().Name().Return(name).AnyTimes()
-		dirEntries = append(dirEntries, mDirEntry)
-
-		tmpFile, err := realOS.CreateTemp("", "gpustat")
-		require.NoError(t, err)
-		_, err = tmpFile.WriteString(content)
-		require.NoError(t, err)
-		require.NoError(t, tmpFile.Close())
-		tmpName := tmpFile.Name()
-		t.Cleanup(func() { _ = realOS.Remove(tmpName) })
-
-		mOS.EXPECT().Open(gomock.Eq(mappingDir + "/" + name)).Return(realOS.Open(tmpName)).AnyTimes()
-	}
-
-	mOS.EXPECT().Stat(gomock.Eq(mappingDir)).Times(2)
-	mOS.EXPECT().ReadDir(gomock.Eq(mappingDir)).Return(dirEntries, nil)
-
-	os = mOS
-	t.Cleanup(func() { os = osinterface.RealOS{} })
+		"2":          "1 2 3\n4004 700\n",
+	})
 
 	sysInfo := testutils.MockGPUDeviceInfo(ctrl, 4, map[int][]deviceinfo.GPUInstanceInfo{
 		3: {{
@@ -109,17 +89,21 @@ func TestHPCProcessJobstats(t *testing.T) {
 				Counter: counter, Attributes: map[string]string{},
 			},
 			{
+				GPU: "2", GPUUUID: testGPU2UUID, Value: "3",
+				Counter: counter, Attributes: map[string]string{},
+			},
+			{
 				GPU: "3", GPUUUID: testGPU1UUID, GPUInstanceID: "0", MigProfile: "1g.10gb", Value: "7",
 				Counter: counter, Attributes: map[string]string{},
 			},
 		},
 	}
 
-	mapper := newHPCMapper(&appconfig.Config{HPCJobMappingDir: mappingDir})
+	mapper := newHPCMapper(hpcTestConfig(mappingDir))
 	require.NoError(t, mapper.Process(metrics, sysInfo))
 
 	metricValues := metrics[counter]
-	require.Len(t, metricValues, 3)
+	require.Len(t, metricValues, 4)
 	slices.SortFunc(metricValues, func(a, b collector.Metric) int {
 		return cmp.Compare(a.GPU, b.GPU)
 	})
@@ -130,17 +114,23 @@ func TestHPCProcessJobstats(t *testing.T) {
 	assert.Equal(t, "25000", metricValues[0].AlterValue)
 	assert.Equal(t, testGPU0UUID, metricValues[0].AlterUUID)
 
-	// GPU 1 matched by a GPU-<uuid> named file with a jobid-only line.
+	// GPU 1 matched by a GPU-<uuid> named file, which takes priority over the
+	// <GPU_ID> file, with a jobid-only line.
 	assert.Equal(t, "2002", metricValues[1].Attributes[HpcJobAttribute])
 	assert.NotContains(t, metricValues[1].Attributes, HpcUserAttribute)
-	assert.Equal(t, "500.000000", metricValues[1].AlterValue)
+	assert.Equal(t, "500", metricValues[1].AlterValue)
 	assert.Equal(t, testGPU1UUID, metricValues[1].AlterUUID)
 
+	// GPU 2 skips a malformed line with more than a job and a user ID.
+	assert.Equal(t, "4004", metricValues[2].Attributes[HpcJobAttribute])
+	assert.Equal(t, "700", metricValues[2].Attributes[HpcUserAttribute])
+	assert.Equal(t, "3000", metricValues[2].AlterValue)
+
 	// GPU 3 MIG instance matched by its MIG-<uuid> named file.
-	assert.Equal(t, "3003", metricValues[2].Attributes[HpcJobAttribute])
-	assert.Equal(t, "600", metricValues[2].Attributes[HpcUserAttribute])
-	assert.Equal(t, "7000", metricValues[2].AlterValue)
-	assert.Equal(t, testMIGUUID, metricValues[2].AlterUUID)
+	assert.Equal(t, "3003", metricValues[3].Attributes[HpcJobAttribute])
+	assert.Equal(t, "600", metricValues[3].Attributes[HpcUserAttribute])
+	assert.Equal(t, "7000", metricValues[3].AlterValue)
+	assert.Equal(t, testMIGUUID, metricValues[3].AlterUUID)
 }
 
 func TestFindMIGUUID(t *testing.T) {

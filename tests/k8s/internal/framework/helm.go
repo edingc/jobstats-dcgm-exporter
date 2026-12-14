@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ import (
 	ginkgo "github.com/onsi/ginkgo/v2"
 	"helm.sh/helm/v4/pkg/action"
 	"helm.sh/helm/v4/pkg/kube"
+	repo "helm.sh/helm/v4/pkg/repo/v1"
 	"helm.sh/helm/v4/pkg/storage/driver"
 	restclient "k8s.io/client-go/rest"
 )
@@ -69,7 +71,7 @@ func NewHelmClient(opts ...HelmClientOption) (*HelmClient, error) {
 	restConfOptions := &helm.RestConfClientOptions{
 		Options: &helm.Options{
 			Namespace:        client.namespace,
-			RepositoryConfig: client.repositoryConfig,
+			RepositoryConfig: repositoryConfigFile(client.repositoryConfig),
 			RepositoryCache:  client.repositoryCache,
 			DebugLog: func(format string, v ...interface{}) {
 				// suppress helm chart client debug log
@@ -155,8 +157,8 @@ func addDebugArgumentIfNotPresent(values *helmValues.Options) {
 				fmt.Fprintln(ginkgo.GinkgoWriter, "Before modification:", value)
 
 				// Parse the arguments format
-				// Expected format: arguments={-f=/etc/dcgm-exporter/default-counters.csv,--collect-interval=1000}
-				// We need to convert this to: arguments={-f=/etc/dcgm-exporter/default-counters.csv,--collect-interval=1000, --debug}
+				// Expected format: arguments={-c=1000}
+				// We need to convert this to: arguments={-c=1000,--debug}
 
 				// Extract the content between curly braces
 				start := strings.Index(value, "{")
@@ -168,7 +170,7 @@ func addDebugArgumentIfNotPresent(values *helmValues.Options) {
 
 					// Add --debug to the arguments content with comma separator
 					if argsContent != "" {
-						argsContent += ", --debug"
+						argsContent += ",--debug"
 					} else {
 						argsContent = "--debug"
 					}
@@ -241,7 +243,7 @@ func (c *HelmClient) buildChartSpec(actionName string, chartOpts HelmChartOption
 	addDebugArgumentIfNotPresent(&values)
 	logChartValues(actionName, c.chart, c.namespace, chartOpts, values)
 
-	waitStrategy := kube.WaitStrategy("")
+	waitStrategy := kube.HookOnlyStrategy
 	if chartOpts.Wait {
 		waitStrategy = kube.StatusWatcherStrategy
 	}
@@ -306,6 +308,23 @@ func logChartValues(actionName string, chartName string, namespace string, chart
 	}
 }
 
+// repositoryConfigFile returns the repositories file inside directory. Helm reads
+// its repository list from a file, not from a directory.
+func repositoryConfigFile(directory string) string {
+	return filepath.Join(directory, "repositories.yaml")
+}
+
+// UsePublishedChart resolves a version or constraint to a chart URL without registering a repository alias.
+func (c *HelmClient) UsePublishedChart(repository, chartName, version string) error {
+	url, err := repo.FindChartInRepoURL(repository, chartName, c.client.GetProviders(), repo.WithChartVersion(version))
+	if err != nil {
+		return fmt.Errorf("resolve published chart %q version %q: %w", chartName, version, err)
+	}
+
+	c.chart = url
+	return nil
+}
+
 // Install deploys the helm chart
 func (c *HelmClient) Install(ctx context.Context, chartOpts HelmChartOptions, valuesOptions ...HelmChartValueOption) (string, error) {
 	chartSpec, err := c.buildChartSpec("install", chartOpts, valuesOptions...)
@@ -349,6 +368,20 @@ func (c *HelmClient) Upgrade(ctx context.Context, releaseName string, chartOpts 
 	}
 
 	return res.Name, err
+}
+
+// ReleaseChartVersion returns the chart version recorded for the named release.
+func (c *HelmClient) ReleaseChartVersion(releaseName string) (string, error) {
+	release, err := c.client.GetRelease(releaseName)
+	if err != nil {
+		return "", fmt.Errorf("get Helm release %q: %w", releaseName, err)
+	}
+
+	if release.Chart == nil || release.Chart.Metadata == nil {
+		return "", fmt.Errorf("release %q has no chart metadata", releaseName)
+	}
+
+	return release.Chart.Metadata.Version, nil
 }
 
 // Uninstall removes a Helm release and tolerates a release that is already gone.
